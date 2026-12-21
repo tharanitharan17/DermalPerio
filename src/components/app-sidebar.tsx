@@ -9,7 +9,7 @@ import {
   SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarFooter,
 } from "@/components/ui/sidebar";
 import { useAuth } from "@/lib/auth";
-import type { Role } from "@/lib/types";
+import { getRoleDisplayName, type Role } from "@/lib/types";
 
 type Item = { title: string; url: string; icon: any; roles: Role[] };
 
@@ -24,7 +24,7 @@ const sections: { label: string; items: Item[] }[] = [
     { title: "Register participant", url: "/participants/new", icon: UserPlus, roles: ["Researcher","PrincipalInvestigator"] },
     { title: "Eligibility screening", url: "/eligibility", icon: ClipboardCheck, roles: ["Researcher","PrincipalInvestigator"] },
     { title: "Informed consent", url: "/consent", icon: FileSignature, roles: ["Researcher","PrincipalInvestigator"] },
-    { title: "Periodontal assessment", url: "/periodontal", icon: Stethoscope, roles: ["Dentist","PrincipalInvestigator"] },
+    { title: "Periodontal assessment", url: "/periodontal", icon: Stethoscope, roles: ["Researcher","PrincipalInvestigator"] },
     { title: "Fingerprint processing", url: "/fingerprint", icon: Fingerprint, roles: ["Researcher","PrincipalInvestigator"] },
     { title: "Extracted features", url: "/features", icon: Cpu, roles: ["Researcher","PrincipalInvestigator","Statistician"] },
     { title: "Participant result", url: "/result", icon: FlaskConical, roles: ["Dentist","PrincipalInvestigator","Researcher"] },
@@ -34,8 +34,8 @@ const sections: { label: string; items: Item[] }[] = [
   { label: "Research analysis", items: [
     { title: "Statistical analysis", url: "/analysis/statistics", icon: ChartBar, roles: ALL },
     { title: "Correlation analysis", url: "/analysis/correlation", icon: TrendingUp, roles: ALL },
-    { title: "Dataset management", url: "/dataset", icon: Database, roles: ["PrincipalInvestigator","Statistician"] },
-    { title: "Model training", url: "/model/train", icon: Brain, roles: ["PrincipalInvestigator","Statistician"] },
+    { title: "Dataset management", url: "/dataset", icon: Database, roles: ["Researcher","PrincipalInvestigator","Statistician"] },
+    { title: "Model training", url: "/model/train", icon: Brain, roles: ["Researcher","PrincipalInvestigator","Statistician"] },
     { title: "Model performance", url: "/model/performance", icon: LineChart, roles: ALL },
     { title: "Reports & exports", url: "/reports", icon: FileText, roles: ALL },
   ]},
@@ -70,7 +70,7 @@ export function AppSidebar() {
       </SidebarHeader>
       <SidebarContent>
         {sections.map((section) => {
-          const visible = section.items.filter((i) => !user || i.roles.includes(user.role));
+          const visible = section.items.filter((i) => !!user && i.roles.includes(user.role));
           if (!visible.length) return null;
           return (
             <SidebarGroup key={section.label}>
@@ -98,7 +98,7 @@ export function AppSidebar() {
           {user && (
             <div className="mb-2 rounded-md bg-sidebar-accent/60 px-2 py-2 text-xs text-sidebar-accent-foreground">
               <div className="truncate font-medium">{user.fullName}</div>
-              <div className="truncate text-sidebar-foreground/70">{user.role}</div>
+              <div className="truncate text-sidebar-foreground/70">{getRoleDisplayName(user.role)}</div>
             </div>
           )}
           <button

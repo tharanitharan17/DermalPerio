@@ -22,18 +22,25 @@ function Register() {
   const nav = useNavigate();
   const [age, setAge] = useState(""); const [gender, setGender] = useState("Female");
   const [group, setGroup] = useState<StudyGroup>("I");
-  const [institution, setInstitution] = useState<string>(PROTOCOL.approvedInstitutions[0]);
+  const [institution] = useState<string>(PROTOCOL.canonicalInstitution);
   const [category, setCategory] = useState<"case" | "control">("case");
   const [ageError, setAgeError] = useState<string | null>(null);
 
   const ageNum = Number(age);
   const ageOk = age && !isNaN(ageNum) && ageNum >= PROTOCOL.ageMin && ageNum <= PROTOCOL.ageMax;
 
-  function submit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!ageOk) { setAgeError(`Age must be ${PROTOCOL.ageMin}-${PROTOCOL.ageMax}`); return; }
     try {
-      const p = api.createParticipant({ group, age: ageNum, gender: gender as any, institution, category, createdBy: user!.id });
+      const p = await api.createParticipant({
+        group,
+        age: ageNum,
+        gender: gender as any,
+        institution,
+        category,
+        createdBy: user!.id,
+      });
       toast.success(`Registered ${p.id}`);
       nav({ to: "/participants/$id", params: { id: p.id } });
     } catch (err: any) { toast.error(err.message); }
@@ -74,11 +81,8 @@ function Register() {
                 <SelectContent><SelectItem value="case">Case (periodontal disease)</SelectItem><SelectItem value="control">Control (healthy periodontium)</SelectItem></SelectContent>
               </Select></div>
             <div className="md:col-span-2"><Label>Institution *</Label>
-              <Select value={institution} onValueChange={setInstitution}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>{PROTOCOL.approvedInstitutions.map(i => <SelectItem key={i} value={i}>{i}</SelectItem>)}</SelectContent>
-              </Select>
-              <p className="mt-1 text-xs text-muted-foreground">Only approved dental hospitals / institutions are permitted.</p>
+              <Input value={PROTOCOL.canonicalInstitution} readOnly className="bg-muted/60" />
+              <p className="mt-1 text-xs text-muted-foreground">Standardized study institution: {PROTOCOL.canonicalInstitution}.</p>
             </div>
             <div className="md:col-span-2 flex justify-end gap-2 border-t pt-4">
               <Button type="button" variant="outline" onClick={() => nav({ to: "/participants" })}>Cancel</Button>

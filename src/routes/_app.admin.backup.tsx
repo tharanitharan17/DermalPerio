@@ -26,7 +26,7 @@ function Backup() {
   return (
     <div className="space-y-4">
       <PageHeader title="Backup & recovery" description="Backups are stored on approved offline encrypted drives. Fingerprint images are never included."
-        actions={<Button onClick={() => { if (user) { api.createBackup({ userId: user.id, role: user.role }); toast.success("Backup created"); } }}>Create encrypted backup</Button>} />
+        actions={<Button onClick={() => { if (user) { void api.createBackup({ userId: user.id, role: user.role }).then(() => toast.success("Backup created")).catch((e: any) => toast.error(e.message)); } }}>Create encrypted backup</Button>} />
       <div className="grid gap-3 md:grid-cols-3">
         <StatCard label="Backups" value={backups.length} />
         <StatCard label="Last backup" value={last ? new Date(last.date).toLocaleDateString() : "—"} />

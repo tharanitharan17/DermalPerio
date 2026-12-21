@@ -34,11 +34,13 @@ function Features() {
   const [newPattern, setNewPattern] = useState<Pattern | "">("");
   const [reason, setReason] = useState("");
 
-  function correct() {
+  async function correct() {
     if (!p || !user || !newPattern || !reason.trim()) { toast.error("Provide new pattern and reason."); return; }
-    api.correctFingerprintPattern(p.id, newPattern as Pattern, reason, { userId: user.id, role: user.role });
-    toast.success("Pattern corrected and audit entry recorded.");
-    setReason(""); setNewPattern("");
+    try {
+      await api.correctFingerprintPattern(p.id, newPattern as Pattern, reason, { userId: user.id, role: user.role });
+      toast.success("Pattern corrected and audit entry recorded.");
+      setReason(""); setNewPattern("");
+    } catch (err: any) { toast.error(err.message); }
   }
 
   return (

@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { api } from "@/lib/api";
 import { subscribe } from "@/lib/store";
 import { PROTOCOL, type PeriodontalStatus } from "@/lib/protocol";
@@ -41,31 +41,44 @@ function Perio() {
   const [pockets, setPockets] = useState(p?.periodontal.pocketFindings ?? "");
   const [obs, setObs] = useState(p?.periodontal.observations ?? "");
 
-  const authorized = hasRole("Dentist", "PrincipalInvestigator");
+  useEffect(() => {
+    setStatus(p?.periodontal.status ?? "");
+    setNotes(p?.periodontal.clinicalNotes ?? "");
+    setDate(p?.periodontal.examinationDate || new Date().toISOString().slice(0, 10));
+    setPlaque(p?.periodontal.plaqueFindings ?? "");
+    setGingival(p?.periodontal.gingivalCondition ?? "");
+    setBleeding(p?.periodontal.bleeding ?? "");
+    setPockets(p?.periodontal.pocketFindings ?? "");
+    setObs(p?.periodontal.observations ?? "");
+  }, [p?.id]);
 
-  function save() {
+  const authorized = hasRole("Researcher", "PrincipalInvestigator");
+
+  async function save() {
     if (!p || !user) return;
-    if (!authorized) { toast.error("Only a Dentist / Periodontist can record findings."); return; }
+    if (!authorized) { toast.error("Only Researcher or Principal Investigator may modify periodontal findings."); return; }
     if (!status) { toast.error("Select periodontal status."); return; }
-    api.updateParticipant(p.id, {
-      periodontal: {
-        status: status as PeriodontalStatus,
-        caseControl: status === "Healthy" ? 0 : 1,
-        clinicalNotes: notes, examinationDate: date, examinerId: user.id,
-        plaqueFindings: plaque, gingivalCondition: gingival, bleeding: bleeding as any,
-        pocketFindings: pockets, observations: obs,
-      },
-      status: "FingerprintPending",
-    }, { userId: user.id, role: user.role });
-    toast.success("Periodontal findings recorded");
-    nav({ to: "/fingerprint", search: { id: p.id } as any });
+    try {
+      await api.updateParticipant(p.id, {
+        periodontal: {
+          status: status as PeriodontalStatus,
+          caseControl: status === "Healthy" ? 0 : 1,
+          clinicalNotes: notes, examinationDate: date, examinerId: user.id,
+          plaqueFindings: plaque, gingivalCondition: gingival, bleeding: bleeding as any,
+          pocketFindings: pockets, observations: obs,
+        },
+        status: "FingerprintPending",
+      }, { userId: user.id, role: user.role });
+      toast.success("Periodontal findings recorded");
+      nav({ to: "/fingerprint", search: { id: p.id } as any });
+    } catch (err: any) { toast.error(err.message); }
   }
 
   return (
     <div className="max-w-3xl">
-      <PageHeader title="Periodontal clinical assessment" description="Findings must be recorded by an authorized dental professional." />
+      <PageHeader title="Periodontal clinical assessment" description="Findings must be recorded by an authorized Researcher or Principal Investigator." />
       <ResearchDisclaimer />
-      {!authorized && <Alert variant="destructive" className="mb-4"><AlertTitle>Restricted</AlertTitle><AlertDescription>You do not have permission to modify clinical findings. Sign in as Dentist / Periodontist.</AlertDescription></Alert>}
+      {!authorized && <Alert variant="destructive" className="mb-4"><AlertTitle>Restricted</AlertTitle><AlertDescription>Only Researcher or Principal Investigator may modify periodontal findings.</AlertDescription></Alert>}
       <Card className="mt-4"><CardHeader><CardTitle className="text-base">Clinical findings</CardTitle></CardHeader>
         <CardContent className="space-y-4">
           <div>

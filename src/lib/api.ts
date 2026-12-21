@@ -1,188 +1,265 @@
 /**
- * Local API layer.
- *
- * DEMO: currently backed by an in-memory store (`./store.ts`).
- * PRODUCTION: replace each function body with a `fetch()` to the local
- *   Python (FastAPI/Flask) backend running on http://127.0.0.1:8000.
- *   Endpoint contracts are in /docs/BACKEND_API.md.
+ * Authenticated Local API Client (FastAPI on 127.0.0.1:8000).
  *
  * SECURITY: raw fingerprint images are NEVER stored, cached, or sent
- * anywhere except a single in-memory processing call.
+ * to the browser. All persistence is server-side SQLite with RBAC + CSRF.
  */
-import { PROTOCOL, type Pattern, type StudyGroup, type Susceptibility } from "./protocol";
-import { store, getDashboardCache, setDashboardCache } from "./store";
-import type { FingerprintFeatures, Participant } from "./types";
+import type { Pattern, StudyGroup, Susceptibility } from "./protocol";
+import { apiFetch } from "./session";
+import { store, type DashboardSnapshot } from "./store";
+import type { AuditLog, BackupEntry, ConsentDocumentMeta, FieldAuditEntry, GroupHistoryEntry, ModelMetrics, Participant } from "./types";
 import type { CaptureResult } from "./scanner";
 
-
-function computeDashboard() {
-  const all = store.participants();
-  const byGroup = (g: StudyGroup) => all.filter((p) => p.group === g);
-  const completedIn = (g: StudyGroup) => byGroup(g).filter((p) => p.status === "Completed" || p.status === "Locked").length;
-  return {
-    total: all.length,
-    target: PROTOCOL.totalParticipants,
-    groups: PROTOCOL.groups.map((g) => ({
-      id: g.id, target: g.target, completed: completedIn(g.id), remaining: g.target - completedIn(g.id),
-      progress: Math.min(100, Math.round((completedIn(g.id) / g.target) * 100)),
-    })),
-    overallProgress: Math.min(100, Math.round((all.filter((p) => p.status === "Completed" || p.status === "Locked").length / PROTOCOL.totalParticipants) * 100)),
-    periodontal: {
-      Healthy: all.filter((p) => p.periodontal.status === "Healthy").length,
-      Gingivitis: all.filter((p) => p.periodontal.status === "Gingivitis").length,
-      Periodontitis: all.filter((p) => p.periodontal.status === "Periodontitis").length,
-    },
-    patterns: {
-      Whorl: all.filter((p) => p.fingerprint.pattern === "Whorl").length,
-      Loop: all.filter((p) => p.fingerprint.pattern === "Loop").length,
-      Arch: all.filter((p) => p.fingerprint.pattern === "Arch").length,
-    },
-    susceptibility: {
-      Low: all.filter((p) => p.susceptibility === "Low").length,
-      Medium: all.filter((p) => p.susceptibility === "Medium").length,
-      High: all.filter((p) => p.susceptibility === "High").length,
-    },
-    pendingFingerprint: all.filter((p) => !p.fingerprint.extracted && p.status !== "Withdrawn").length,
-    pendingPeriodontal: all.filter((p) => !p.periodontal.status && p.status !== "Withdrawn").length,
-  };
+async function parseError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { detail?: unknown; error?: unknown };
+    if (typeof body.detail === "string" && body.detail.trim()) return body.detail;
+    if (typeof body.error === "string" && body.error.trim()) return body.error;
+  } catch {
+    /* ignore */
+  }
+  return fallback;
 }
 
-
 export const api = {
-  // --- dashboard
-  dashboard: () => {
-    const cached = getDashboardCache();
-    if (cached) return cached as ReturnType<typeof computeDashboard>;
-    const value = computeDashboard();
-    setDashboardCache(value);
-    return value;
+  async hydrate(role?: string): Promise<void> {
+    try {
+      const [pRes, dRes, mRes] = await Promise.all([
+        apiFetch("/api/participants", { method: "GET" }),
+        apiFetch("/api/dashboard", { method: "GET" }),
+        apiFetch("/api/model/metrics", { method: "GET" }),
+      ]);
+      if (pRes.ok) store.setParticipants((await pRes.json()) as Participant[]);
+      if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+      if (mRes.ok) store.setMetrics((await mRes.json()) as ModelMetrics[]);
+
+      if (role === "Administrator" || role === "PrincipalInvestigator") {
+        const [aRes, bRes] = await Promise.all([
+          apiFetch("/api/admin/audit-logs", { method: "GET" }),
+          apiFetch("/api/admin/backups", { method: "GET" }),
+        ]);
+        if (aRes.ok) store.setAudit((await aRes.json()) as AuditLog[]);
+        if (bRes.ok) store.setBackups((await bRes.json()) as BackupEntry[]);
+      }
+      store.setSyncError(null);
+    } catch {
+      store.setSyncError("Unable to reach local backend (http://localhost:8000).");
+    }
   },
 
+  clear() {
+    store.clearAll();
+  },
 
+  dashboard: () => store.dashboard(),
   participants: () => store.participants(),
   participant: (id: string) => store.getParticipant(id),
 
-  createParticipant(input: { group: StudyGroup; age: number; gender: Participant["gender"]; institution: string; category: "case" | "control"; createdBy: string }) {
-    if (input.age < PROTOCOL.ageMin || input.age > PROTOCOL.ageMax) {
-      throw new Error(`Age must be between ${PROTOCOL.ageMin} and ${PROTOCOL.ageMax}.`);
-    }
-    const id = store.nextParticipantId();
-    const p: Participant = {
-      id, group: input.group, registrationDate: new Date().toISOString(),
-      age: input.age, gender: input.gender, institution: input.institution, category: input.category,
-      eligibility: { ageInRange: true, caseOrControl: input.category, writtenConsent: false,
-        exclusion: { systemicDisease: false, diabetes: false, hypertension: false, recentPerioTreatment: false, noConsent: false },
-        eligible: false },
-      consent: { obtained: false, date: "", documentRef: "", researcherId: "", dataUsageExplained: false, privacyExplained: false, voluntaryConfirmed: false },
-      periodontal: { status: null, caseControl: null, clinicalNotes: "", examinationDate: "", examinerId: "",
-        plaqueFindings: "", gingivalCondition: "", bleeding: "", pocketFindings: "", observations: "" },
-      fingerprint: { pattern: null, ridgeDensity: null, minutiaeCount: null, ridgeFlow: null, ridgeFrequency: null,
-        qualityScore: null, quality: null, extracted: false, processingDate: null, algorithmVersion: "fp-1.0.0", manuallyCorrected: false },
-      susceptibility: null, status: "EligibilityPending", createdBy: input.createdBy, updatedAt: new Date().toISOString(),
-    };
-    store.addParticipant(p);
-    store.log({ userId: input.createdBy, role: "Researcher", action: "participant.create", participantId: id, status: "success" });
-    return p;
+  async fetchParticipant(id: string): Promise<Participant> {
+    const res = await apiFetch(`/api/participants/${encodeURIComponent(id)}`, { method: "GET" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to load participant."));
+    const rec = (await res.json()) as Participant;
+    store.upsertParticipant(rec);
+    return rec;
   },
 
-  updateParticipant(id: string, patch: Partial<Participant>, actor: { userId: string; role: any; reason?: string }) {
-    const before = store.getParticipant(id);
-    store.updateParticipant(id, patch);
-    store.log({ userId: actor.userId, role: actor.role, action: "participant.update", participantId: id, reason: actor.reason, status: "success", previousValue: JSON.stringify(before?.status), newValue: JSON.stringify(patch.status ?? before?.status) });
-    return store.getParticipant(id);
-  },
-
-  /**
-   * Process a fingerprint file IN MEMORY ONLY.
-   * The File is read to derive placeholder demo features and then dropped.
-   * NOTHING about the raw image is retained: no base64, no URL, no blob, no localStorage.
-   */
-  async processFingerprint(participantId: string, file: File, actor: { userId: string; role: any }): Promise<FingerprintFeatures> {
-    // read only to derive a stable pseudo-feature seed from size; then discard.
-    const size = file.size;
-    // deterministic "extraction" for demo
-    const patterns: Pattern[] = ["Whorl", "Loop", "Arch"];
-    const pattern = patterns[size % 3];
-    const features: FingerprintFeatures = {
-      pattern,
-      ridgeDensity: 10 + (size % 8),
-      minutiaeCount: 40 + (size % 30),
-      ridgeFlow: Math.round(((size % 100) / 100) * 100) / 100,
-      ridgeFrequency: Math.round((8 + (size % 5)) * 10) / 10,
-      qualityScore: 70 + (size % 25),
-      quality: (size % 25) > 5 ? "Good" : "Acceptable",
-      extracted: true,
-      processingDate: new Date().toISOString(),
-      algorithmVersion: "fp-1.0.0",
-      manuallyCorrected: false,
-    };
-    store.updateParticipant(participantId, { fingerprint: features });
-    store.log({ userId: actor.userId, role: actor.role, action: "fingerprint.process", participantId, status: "success", newValue: `pattern=${pattern};quality=${features.quality}` });
-    store.log({ userId: actor.userId, role: actor.role, action: "fingerprint.tempImageDeleted", participantId, status: "success", reason: "Original fingerprint image discarded after in-memory feature extraction." });
-    return features;
-  },
-
-  /**
-   * Persist a 10-finger capture session.
-   * Input contains ONLY derived research fields returned by the local backend —
-   * no image bytes, no biometric template, nothing reversible.
-   */
-  saveFingerprintSession(participantId: string, captures: CaptureResult[], actor: { userId: string; role: any }) {
-    if (!captures.length) return null;
-    const count = (pt: Pattern) => captures.filter((c) => c.pattern === pt).length;
-    const dominant = (["Whorl", "Loop", "Arch"] as Pattern[])
-      .sort((a, b) => count(b) - count(a))[0];
-    const avg = (f: (c: CaptureResult) => number) =>
-      Math.round((captures.reduce((s, c) => s + f(c), 0) / captures.length) * 100) / 100;
-    const qualityScore = Math.round(avg((c) => c.qualityScore));
-    const features: FingerprintFeatures = {
-      pattern: dominant,
-      ridgeDensity: avg((c) => c.ridgeDensity),
-      minutiaeCount: Math.round(avg((c) => c.minutiaeCount)),
-      ridgeFlow: avg((c) => c.ridgeFlow),
-      ridgeFrequency: avg((c) => c.ridgeFrequency),
-      qualityScore,
-      quality: qualityScore >= 75 ? "Good" : "Acceptable",
-      extracted: true,
-      processingDate: new Date().toISOString(),
-      algorithmVersion: captures[0].algorithmVersion,
-      manuallyCorrected: false,
-    };
-    store.updateParticipant(participantId, { fingerprint: features });
-    store.log({ userId: actor.userId, role: actor.role, action: "fingerprint.captureSession", participantId, status: "success", newValue: `fingers=${captures.length};pattern=${dominant};quality=${features.quality}` });
-    store.log({ userId: actor.userId, role: actor.role, action: "fingerprint.imagesDiscarded", participantId, status: "success", reason: "Local backend confirmed release of every raw scan buffer. No image was stored or transmitted." });
-    return features;
-  },
-
-  correctFingerprintPattern(participantId: string, newPattern: Pattern, reason: string, actor: { userId: string; role: any }) {
-
-    const p = store.getParticipant(participantId);
-    if (!p) return;
-    const prev = p.fingerprint.pattern;
-    store.updateParticipant(participantId, {
-      fingerprint: { ...p.fingerprint, pattern: newPattern, manuallyCorrected: true, correctionReason: reason },
+  async createParticipant(input: {
+    group: StudyGroup;
+    age: number;
+    gender: Participant["gender"];
+    institution: string;
+    category: "case" | "control";
+    createdBy: string;
+  }): Promise<Participant> {
+    const res = await apiFetch("/api/participants", {
+      method: "POST",
+      body: JSON.stringify({
+        group: input.group,
+        age: input.age,
+        gender: input.gender,
+        institution: input.institution,
+        category: input.category,
+      }),
     });
-    store.log({ userId: actor.userId, role: actor.role, action: "fingerprint.correctPattern", participantId, previousValue: String(prev), newValue: newPattern, reason, status: "success" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to register participant."));
+    const created = (await res.json()) as Participant;
+    store.upsertParticipant(created);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return created;
   },
 
-  generatePrediction(participantId: string) {
-    const p = store.getParticipant(participantId);
-    if (!p) return null;
-    // Rule: use periodontal status to derive susceptibility category. No raw probabilities exposed.
-    let susc: Susceptibility = "Low";
-    if (p.periodontal.status === "Gingivitis") susc = "Medium";
-    else if (p.periodontal.status === "Periodontitis") susc = "High";
-    store.updateParticipant(participantId, { susceptibility: susc });
-    return susc;
+  async updateParticipant(
+    id: string,
+    patch: Partial<Participant>,
+    actor?: { userId: string; role: any; reason?: string },
+  ): Promise<Participant> {
+    const payload = actor?.reason ? { ...patch, _reason: actor.reason } : patch;
+    const res = await apiFetch(`/api/participants/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to update participant."));
+    const updated = (await res.json()) as Participant;
+    store.upsertParticipant(updated);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return updated;
+  },
+
+  async getParticipantHistory(id: string): Promise<{ groupHistory: GroupHistoryEntry[]; fieldHistory: FieldAuditEntry[] }> {
+    const res = await apiFetch(`/api/participants/${id}/history`, { method: "GET" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to load participant history."));
+    return (await res.json()) as { groupHistory: GroupHistoryEntry[]; fieldHistory: FieldAuditEntry[] };
+  },
+
+  async uploadConsentDocument(
+    participantId: string,
+    formData: FormData,
+  ): Promise<{ document: ConsentDocumentMeta; participant: Participant }> {
+    const res = await apiFetch(`/api/participants/${participantId}/consent/document`, {
+      method: "POST",
+      body: formData,
+    }, 30000);
+    if (!res.ok) throw new Error(await parseError(res, "Failed to upload consent document."));
+    const data = (await res.json()) as { document: ConsentDocumentMeta; participant: Participant };
+    store.upsertParticipant(data.participant);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return data;
+  },
+
+  async getConsentDocumentMeta(
+    participantId: string,
+  ): Promise<{ current: ConsentDocumentMeta | null; history: ConsentDocumentMeta[] }> {
+    const res = await apiFetch(`/api/participants/${participantId}/consent/document`, { method: "GET" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to load consent document metadata."));
+    return (await res.json()) as { current: ConsentDocumentMeta | null; history: ConsentDocumentMeta[] };
+  },
+
+  async fetchConsentDocumentBlob(participantId: string, docId?: string): Promise<{ blob: Blob; mimeType: string }> {
+    const qs = docId ? `?doc_id=${encodeURIComponent(docId)}` : "";
+    const res = await apiFetch(`/api/participants/${participantId}/consent/document/download${qs}`, { method: "GET" }, 20000);
+    if (!res.ok) throw new Error(await parseError(res, "Unable to load consent document."));
+    const blob = await res.blob();
+    return { blob, mimeType: blob.type || "application/octet-stream" };
+  },
+
+  async withdrawConsent(
+    participantId: string,
+    body: { reason: string; retainData: boolean; notes?: string },
+  ): Promise<Participant> {
+    const res = await apiFetch(`/api/participants/${participantId}/consent/withdraw`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to withdraw consent."));
+    const updated = (await res.json()) as Participant;
+    store.upsertParticipant(updated);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return updated;
+  },
+
+  async saveFingerprintSession(
+    participantId: string,
+    captures: CaptureResult[],
+    _actor?: { userId: string; role: any },
+  ): Promise<Participant | null> {
+    if (!captures.length) return null;
+    const res = await apiFetch(`/api/participants/${participantId}/fingerprint/session/save`, {
+      method: "POST",
+      body: JSON.stringify({ captures }),
+    });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to save fingerprint summary."));
+    const updated = (await res.json()) as Participant;
+    store.upsertParticipant(updated);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return updated;
+  },
+
+  async correctFingerprintPattern(
+    participantId: string,
+    newPattern: Pattern,
+    reason: string,
+    _actor?: { userId: string; role: any },
+  ): Promise<Participant> {
+    const res = await apiFetch(`/api/participants/${participantId}/fingerprint/pattern-correction`, {
+      method: "POST",
+      body: JSON.stringify({ pattern: newPattern, reason }),
+    });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to record pattern correction."));
+    const updated = (await res.json()) as Participant;
+    store.upsertParticipant(updated);
+    return updated;
+  },
+
+  async generatePrediction(participantId: string): Promise<Susceptibility> {
+    const res = await apiFetch(`/api/participants/${participantId}/prediction`, { method: "POST" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to generate susceptibility."));
+    const data = (await res.json()) as { susceptibility: Susceptibility };
+    const pRes = await apiFetch(`/api/participants/${participantId}`, { method: "GET" });
+    if (pRes.ok) store.upsertParticipant((await pRes.json()) as Participant);
+    const dRes = await apiFetch("/api/dashboard", { method: "GET" });
+    if (dRes.ok) store.setDashboard((await dRes.json()) as DashboardSnapshot);
+    return data.susceptibility;
+  },
+
+  async inspectDataset(): Promise<any> {
+    const res = await apiFetch("/api/model/inspect", { method: "GET" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to inspect dataset."));
+    return res.json();
+  },
+
+  async trainModels(body: {
+    algorithms: ("rf" | "svm" | "lr")[];
+    trainSplitPct: number;
+    randomSeed: number;
+    rfTrees?: number;
+    rfMaxDepth?: number | null;
+    svmC?: number;
+    lrC?: number;
+  }): Promise<{ inspection: any; models: ModelMetrics[] }> {
+    const res = await apiFetch("/api/model/train", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }, 60000);
+    if (!res.ok) throw new Error(await parseError(res, "Model training failed."));
+    const data = (await res.json()) as { inspection: any; models: ModelMetrics[] };
+    const mRes = await apiFetch("/api/model/metrics", { method: "GET" });
+    if (mRes.ok) store.setMetrics((await mRes.json()) as ModelMetrics[]);
+    return data;
+  },
+
+  async activateModel(version: string): Promise<ModelMetrics> {
+    const res = await apiFetch(`/api/model/${encodeURIComponent(version)}/activate`, { method: "POST" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to activate model."));
+    const activated = (await res.json()) as ModelMetrics;
+    const mRes = await apiFetch("/api/model/metrics", { method: "GET" });
+    if (mRes.ok) store.setMetrics((await mRes.json()) as ModelMetrics[]);
+    return activated;
+  },
+
+  async rollbackModel(): Promise<ModelMetrics> {
+    const res = await apiFetch("/api/model/rollback", { method: "POST" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to rollback model."));
+    const rolled = (await res.json()) as ModelMetrics;
+    const mRes = await apiFetch("/api/model/metrics", { method: "GET" });
+    if (mRes.ok) store.setMetrics((await mRes.json()) as ModelMetrics[]);
+    return rolled;
   },
 
   audit: () => store.audit(),
-  users: () => store.users(),
+  users: () => [],
   metrics: () => store.metrics(),
   backups: () => store.backups(),
-  createBackup(actor: { userId: string; role: any }) {
-    const id = `B-${String(store.backups().length + 1).padStart(3, "0")}`;
-    store.addBackup({ id, date: new Date().toISOString(), fileRef: `backup_${Date.now()}.enc`, authorizedBy: actor.userId, integrityVerified: true, restoreTested: false, notes: "Encrypted backup; excludes fingerprint images." });
-    store.log({ userId: actor.userId, role: actor.role, action: "backup.create", status: "success" });
+
+  async createBackup(_actor?: { userId: string; role: any }): Promise<BackupEntry> {
+    const res = await apiFetch("/api/admin/backups", { method: "POST" });
+    if (!res.ok) throw new Error(await parseError(res, "Failed to create backup."));
+    const entry = (await res.json()) as BackupEntry;
+    store.setBackups([...store.backups(), entry]);
+    return entry;
   },
 };

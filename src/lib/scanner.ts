@@ -19,21 +19,23 @@
  * See /docs/SCANNER_INTEGRATION.md for the backend adapter contract.
  */
 import type { Pattern } from "./protocol";
+import { apiFetch, getBackendBase } from "./session";
 
 /** Loopback only. Never point this at a remote host. */
-export const LOCAL_BACKEND = "http://127.0.0.1:8000";
+export const LOCAL_BACKEND = getBackendBase();
 
 export type Hand = "Right" | "Left";
 export type FingerName = "Thumb" | "Index" | "Middle" | "Ring" | "Little";
 
 export const FINGERS: FingerName[] = ["Thumb", "Index", "Middle", "Ring", "Little"];
-export const HANDS: Hand[] = ["Right", "Left"];
+export const HANDS: Hand[] = ["Left", "Right"];
 
 export interface FingerSlot { hand: Hand; finger: FingerName }
 export const CAPTURE_ORDER: FingerSlot[] = HANDS.flatMap((hand) =>
   FINGERS.map((finger) => ({ hand, finger })),
 );
 export const slotKey = (s: FingerSlot) => `${s.hand}-${s.finger}`;
+export const slotLabel = (s: FingerSlot) => `${s.hand} ${s.finger}`;
 
 export type ScannerState = "connected" | "disconnected" | "backend-unavailable";
 
@@ -48,15 +50,24 @@ export interface ScannerStatus {
 export interface CaptureResult {
   hand: Hand;
   finger: FingerName;
+  imageWidth?: number;
+  imageHeight?: number;
+  imageDpi?: number;
+  compressionFormat?: string;
   qualityScore: number;              // 0-100
   quality: "Good" | "Acceptable" | "Poor" | "Invalid";
+  qualitySource?: string;
   pattern: Pattern;
+  patternSubtype?: string | null;
+  patternExperimental?: boolean;
   /** null when the classifier does not provide a valid confidence value. */
   confidence: number | null;         // 0-1
   ridgeDensity: number;
   minutiaeCount: number;
   ridgeFlow: number;
   ridgeFrequency: number;
+  featureExtractionStatus?: string;
+  analysisStatus?: string;
   processingDate: string;
   algorithmVersion: string;
   /** Backend-asserted: raw image buffer released. Never assumed by the UI. */
@@ -78,19 +89,19 @@ export const ERROR_TEXT: Record<CaptureError["code"], string> = {
 
 export class ScanFailure extends Error {
   code: CaptureError["code"];
-  constructor(code: CaptureError["code"]) {
-    super(ERROR_TEXT[code]);
+  detail?: string;
+  constructor(code: CaptureError["code"], detail?: string) {
+    super(detail || ERROR_TEXT[code]);
     this.code = code;
+    this.detail = detail;
   }
 }
 
 /**
- * DEMO ADAPTER
- * The local backend is not running inside this preview environment, so the
- * workflow falls back to a clearly-labelled simulation. It fabricates only
- * derived research fields — it never creates, reads or stores an image.
+ * DEMO ADAPTER (isolated opt-in only via VITE_SCANNER_DEMO=true).
+ * Never enabled by default and never triggered silently on hardware failure.
  */
-const DEMO = true;
+const DEMO = import.meta.env.VITE_SCANNER_DEMO === "true";
 
 function demoResult(slot: FingerSlot, attempt: number): CaptureResult {
   const seed = (slotKey(slot).length * 7 + attempt * 13 + Date.now() % 97) % 100;
@@ -115,24 +126,25 @@ function demoResult(slot: FingerSlot, attempt: number): CaptureResult {
   };
 }
 
-async function localFetch(path: string, init?: RequestInit) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 8000);
+async function localFetch(path: string, init?: RequestInit, timeoutMs = 8000) {
+  return apiFetch(path, init, timeoutMs);
+}
+
+async function readErrorDetail(res: Response): Promise<string | undefined> {
   try {
-    return await fetch(`${LOCAL_BACKEND}${path}`, {
-      ...init,
-      signal: ctl.signal,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    });
-  } finally {
-    clearTimeout(t);
+    const body = (await res.json()) as { detail?: unknown; error?: unknown };
+    if (typeof body.detail === "string" && body.detail.trim()) return body.detail;
+    if (typeof body.error === "string" && body.error.trim()) return body.error;
+  } catch {
+    /* ignore non-JSON error body */
   }
+  return undefined;
 }
 
 /** GET /api/scanner/status — device presence, never credentials. */
 export async function getScannerStatus(): Promise<ScannerStatus> {
   try {
-    const res = await localFetch("/api/scanner/status");
+    const res = await localFetch("/api/scanner/status", undefined, 5000);
     if (!res.ok) return { state: "backend-unavailable" };
     const body = (await res.json()) as { connected: boolean; deviceName?: string };
     return { state: body.connected ? "connected" : "disconnected", deviceName: body.deviceName };
@@ -153,13 +165,18 @@ export async function captureFinger(
   attempt = 0,
 ): Promise<CaptureResult> {
   try {
-    const res = await localFetch(`/api/participants/${participantId}/fingerprint/capture`, {
-      method: "POST",
-      body: JSON.stringify({ hand: slot.hand, finger: slot.finger }),
-    });
-    if (res.status === 409) throw new ScanFailure("scanner-disconnected");
-    if (res.status === 422) throw new ScanFailure("poor-quality");
-    if (!res.ok) throw new ScanFailure("processing-failed");
+    const res = await localFetch(
+      `/api/participants/${participantId}/fingerprint/capture`,
+      {
+        method: "POST",
+        body: JSON.stringify({ hand: slot.hand, finger: slot.finger }),
+      },
+      25000,
+    );
+    if (res.status === 409) throw new ScanFailure("scanner-disconnected", await readErrorDetail(res));
+    if (res.status === 422) throw new ScanFailure("poor-quality", await readErrorDetail(res));
+    if (res.status === 503) throw new ScanFailure("backend-unavailable", await readErrorDetail(res));
+    if (!res.ok) throw new ScanFailure("processing-failed", await readErrorDetail(res));
     return (await res.json()) as CaptureResult;
   } catch (e) {
     if (e instanceof ScanFailure) throw e;
@@ -168,6 +185,57 @@ export async function captureFinger(
       return demoResult(slot, attempt);
     }
     throw new ScanFailure("backend-unavailable");
+  }
+}
+
+export interface FingerSessionRecord {
+  participantId: string;
+  fingerKey: string;
+  hand: Hand;
+  finger: FingerName;
+  status: "Pending" | "Scanning" | "Analyzed" | "Failed";
+  captureTimestamp: string | null;
+  scannerStatus: string | null;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  imageDpi: number | null;
+  compressionFormat: string | null;
+  qualityScore: number | null;
+  quality: "Good" | "Acceptable" | "Poor" | "Invalid" | null;
+  qualitySource: string | null;
+  pattern: Pattern | null;
+  patternSubtype?: string | null;
+  patternExperimental: boolean;
+  confidence: number | null;
+  ridgeDensity: number | null;
+  minutiaeCount: number | null;
+  ridgeFlow: number | null;
+  ridgeFrequency: number | null;
+  featureExtractionStatus: string | null;
+  analysisStatus: string | null;
+  errorMessage: string | null;
+  algorithmVersion: string | null;
+  imageDiscarded: boolean;
+}
+
+export interface ParticipantFingerSession {
+  participantId: string;
+  totalRequired: number;
+  completedCount: number;
+  pendingCount: number;
+  failedCount: number;
+  progressPercent: number;
+  collectionCompleted: boolean;
+  fingers: FingerSessionRecord[];
+}
+
+export async function getParticipantFingerSession(participantId: string): Promise<ParticipantFingerSession | null> {
+  try {
+    const res = await localFetch(`/api/participants/${participantId}/fingerprint/session`, undefined, 5000);
+    if (!res.ok) return null;
+    return (await res.json()) as ParticipantFingerSession;
+  } catch {
+    return null;
   }
 }
 

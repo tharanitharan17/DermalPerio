@@ -1,13 +1,13 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
+import { apiFetch } from "@/lib/session";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { PROTOCOL } from "@/lib/protocol";
-import type { Role } from "@/lib/types";
 import { toast } from "sonner";
 import { Fingerprint, ShieldCheck } from "lucide-react";
 
@@ -17,30 +17,62 @@ export const Route = createFileRoute("/login")({
 });
 
 function LoginPage() {
-  const { login, loginAs } = useAuth();
+  const { login, refreshSession, sessionExpired, clearSessionExpired } = useAuth();
   const nav = useNavigate();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [role, setRole] = useState<Role>("Researcher");
+  const [totpCode, setTotpCode] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await apiFetch("/api/auth/setup-status", { method: "GET" }, 4000);
+        if (res.ok) {
+          const data = (await res.json()) as { needsAdminSetup: boolean };
+          setNeedsAdminSetup(data.needsAdminSetup);
+          if (data.needsAdminSetup) clearSessionExpired();
+        }
+      } catch {
+        /* ignore */
+      }
+    })();
+  }, [clearSessionExpired]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
+    clearSessionExpired();
     try {
-      if (password.length < 8) throw new Error("Password must be at least 8 characters.");
-      await login(username || "res", password);
+      if (needsAdminSetup) {
+        if (password.length < 12) throw new Error("Administrator password must be at least 12 characters.");
+        const res = await apiFetch("/api/auth/bootstrap-admin", {
+          method: "POST",
+          body: JSON.stringify({ username, fullName, password }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(err.detail || "Administrator setup failed.");
+        }
+        const verified = await refreshSession();
+        if (!verified) {
+          throw new Error("Administrator created, but session verification failed.");
+        }
+        toast.success("Initial Administrator account created.");
+        nav({ to: "/dashboard" });
+        return;
+      }
+
+      await login(username, password, totpCode.trim() || undefined);
       toast.success("Signed in");
       nav({ to: "/dashboard" });
     } catch (err: any) {
       toast.error(err.message || "Sign-in failed");
-    } finally { setLoading(false); }
-  }
-
-  function demo() {
-    loginAs(role);
-    toast.success(`Signed in as ${role} (demo)`);
-    nav({ to: "/dashboard" });
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -48,7 +80,7 @@ function LoginPage() {
       <div className="hidden flex-col justify-between bg-primary p-10 text-primary-foreground lg:flex">
         <div className="flex items-center gap-2">
           <Fingerprint className="h-6 w-6" />
-          <span className="font-semibold">DermalPerio Study Console</span>
+          <span className="font-semibold">DermalPerio Study Console · {PROTOCOL.canonicalInstitution}</span>
         </div>
         <div className="space-y-4">
           <h1 className="text-3xl font-semibold leading-tight">{PROTOCOL.title}</h1>
@@ -67,39 +99,48 @@ function LoginPage() {
       <div className="flex items-center justify-center p-6">
         <Card className="w-full max-w-md">
           <CardHeader>
-            <CardTitle>Sign in</CardTitle>
-            <CardDescription>Institutional research personnel only.</CardDescription>
+            <CardTitle>{needsAdminSetup ? "Initial Administrator Setup" : "Sign in"}</CardTitle>
+            <CardDescription>
+              {needsAdminSetup
+                ? "Create the first local Administrator account to initialize role-based access control."
+                : "Institutional research personnel only."}
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            {sessionExpired && (
+              <Alert variant="destructive">
+                <AlertTitle>Session expired</AlertTitle>
+                <AlertDescription>Your session expired or was invalidated. Please sign in again.</AlertDescription>
+              </Alert>
+            )}
             <form onSubmit={submit} className="space-y-3">
+              {needsAdminSetup && (
+                <div>
+                  <Label htmlFor="fn">Full name</Label>
+                  <Input id="fn" value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="Administrator Name" required />
+                </div>
+              )}
               <div>
                 <Label htmlFor="u">Username</Label>
-                <Input id="u" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="e.g. res" autoComplete="username" />
+                <Input id="u" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Assigned username" autoComplete="username" required />
               </div>
               <div>
                 <Label htmlFor="p">Password</Label>
-                <Input id="p" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" autoComplete="current-password" />
-                <p className="mt-1 text-xs text-muted-foreground">Minimum 8 characters. Local auth only.</p>
+                <Input id="p" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••••••" autoComplete="current-password" required />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {needsAdminSetup ? "Minimum 12 characters. Hashed with Argon2id." : "Verified by local server (Argon2id + HttpOnly session)."}
+                </p>
               </div>
-              <Button type="submit" disabled={loading} className="w-full">Sign in</Button>
+              {!needsAdminSetup && (
+                <div>
+                  <Label htmlFor="mfa">Authenticator code (if MFA enabled)</Label>
+                  <Input id="mfa" inputMode="numeric" maxLength={6} value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="6-digit code (optional)" />
+                </div>
+              )}
+              <Button type="submit" disabled={loading} className="w-full">
+                {needsAdminSetup ? "Create Administrator & Sign in" : "Sign in"}
+              </Button>
             </form>
-            <div className="relative py-2 text-center text-xs uppercase text-muted-foreground">
-              <span className="bg-card px-2">Demo access</span>
-              <div className="absolute inset-x-0 top-1/2 -z-10 h-px bg-border" />
-            </div>
-            <div className="space-y-2">
-              <Label>Sign in as</Label>
-              <Select value={role} onValueChange={(v) => setRole(v as Role)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {(["PrincipalInvestigator", "Researcher", "Dentist", "Statistician", "Administrator"] as Role[]).map((r) => (
-                    <SelectItem key={r} value={r}>{r}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Button variant="secondary" onClick={demo} className="w-full">Continue as {role}</Button>
-              <p className="text-xs text-muted-foreground">Demo shortcut only. Production build uses local authentication (bcrypt/argon2 in the FastAPI backend).</p>
-            </div>
           </CardContent>
         </Card>
       </div>

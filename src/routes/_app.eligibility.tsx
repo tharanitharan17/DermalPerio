@@ -37,14 +37,16 @@ function Eligibility() {
   const ageOk = p ? (p.age >= PROTOCOL.ageMin && p.age <= PROTOCOL.ageMax) : false;
   const eligible = ageOk && writtenConsent && !anyExcluded;
 
-  function save() {
+  async function save() {
     if (!p || !user) return;
-    api.updateParticipant(p.id, {
-      eligibility: { ageInRange: ageOk, caseOrControl: p.category, writtenConsent, exclusion: excl, eligible },
-      status: !eligible ? "Ineligible" : "ConsentPending",
-    }, { userId: user.id, role: user.role, reason: "Eligibility screening" });
-    toast[eligible ? "success" : "warning"](eligible ? "Participant is eligible" : "Participant is not eligible");
-    if (eligible) nav({ to: "/consent", search: { id: p.id } as any });
+    try {
+      await api.updateParticipant(p.id, {
+        eligibility: { ageInRange: ageOk, caseOrControl: p.category, writtenConsent, exclusion: excl, eligible },
+        status: !eligible ? "Ineligible" : "ConsentPending",
+      }, { userId: user.id, role: user.role, reason: "Eligibility screening" });
+      toast[eligible ? "success" : "warning"](eligible ? "Participant is eligible" : "Participant is not eligible");
+      if (eligible) nav({ to: "/consent", search: { id: p.id } as any });
+    } catch (err: any) { toast.error(err.message); }
   }
 
   return (

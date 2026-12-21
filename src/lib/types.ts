@@ -7,6 +7,19 @@ export type Role =
   | "Statistician"
   | "Administrator";
 
+export const ROLE_LABELS: Record<Role, string> = {
+  Administrator: "Administrator",
+  PrincipalInvestigator: "Principal Investigator",
+  Researcher: "Researcher",
+  Dentist: "Dentist / Clinical Examiner",
+  Statistician: "Statistician",
+};
+
+export function getRoleDisplayName(role?: Role | string | null): string {
+  if (!role) return "—";
+  return (ROLE_LABELS as Record<string, string>)[role] ?? role;
+}
+
 export interface User {
   id: string;
   username: string;
@@ -50,6 +63,50 @@ export interface Consent {
   dataUsageExplained: boolean;
   privacyExplained: boolean;
   voluntaryConfirmed: boolean;
+  documentId?: string;
+  documentFilename?: string;
+  documentUploadedAt?: string;
+  documentUploadedBy?: string;
+  encryptedAtRest?: boolean;
+  withdrawnAt?: string;
+}
+
+export interface ConsentDocumentMeta {
+  id: string;
+  participantId: string;
+  originalFilename: string;
+  mimeType: string;
+  fileSize: number;
+  sha256Hash: string;
+  encryptedAtRest: boolean;
+  documentRef: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  replacedBy?: string | null;
+  isCurrent: boolean;
+  status: "Active" | "Replaced" | "Withdrawn";
+}
+
+export interface GroupHistoryEntry {
+  id: number;
+  previousGroup: StudyGroup | null;
+  previousGroupLabel?: string | null;
+  newGroup: StudyGroup;
+  newGroupLabel?: string;
+  changedBy: string;
+  changedAt: string;
+  reason: string;
+}
+
+export interface FieldAuditEntry {
+  id: number;
+  fieldName: string;
+  previousValue: string;
+  newValue: string;
+  changedBy: string;
+  changedByRole: string;
+  changedAt: string;
+  reason: string;
 }
 
 export interface PeriodontalAssessment {
@@ -67,7 +124,15 @@ export interface PeriodontalAssessment {
 
 export interface FingerprintFeatures {
   pattern: Pattern | null;
+  patternSummaryRule?: string;
+  completedFingers?: number;
   ridgeDensity: number | null;
+  autoRidgeDensity?: number | null;
+  manualRidgeDensity?: number | null;
+  ridgeDensitySource?: "automatic" | "manual_correction" | null;
+  ridgeDensityCorrectedAt?: string | null;
+  ridgeDensityCorrectedBy?: string | null;
+  ridgeDensityCorrectionReason?: string | null;
   minutiaeCount: number | null;
   ridgeFlow: number | null;
   ridgeFrequency: number | null;
@@ -83,6 +148,7 @@ export interface FingerprintFeatures {
 export interface Participant {
   id: string; // PD-XXX
   group: StudyGroup;
+  groupLabel?: string;
   registrationDate: string;
   age: number;
   gender: "Male" | "Female" | "Other" | "Undisclosed";
@@ -93,6 +159,8 @@ export interface Participant {
   periodontal: PeriodontalAssessment;
   fingerprint: FingerprintFeatures;
   susceptibility: Susceptibility | null;
+  modelVersion?: string;
+  resultDate?: string;
   status: RecordStatus;
   withdrawn?: {
     date: string;
@@ -102,6 +170,7 @@ export interface Participant {
     notes: string;
   };
   createdBy: string;
+  updatedBy?: string;
   updatedAt: string;
 }
 

@@ -32,15 +32,17 @@ function Withdrawal() {
   const [retain, setRetain] = useState(true);
   const [notes, setNotes] = useState("");
 
-  function submit() {
+  async function submit() {
     if (!p || !user) { toast.error("Select participant"); return; }
     if (!reason.trim()) { toast.error("Enter reason"); return; }
-    api.updateParticipant(p.id, {
-      status: "Withdrawn",
-      withdrawn: { date, reason, retainData: retain, authorizedBy: user.id, notes },
-    }, { userId: user.id, role: user.role, reason: "Withdrawal" });
-    toast.success(`${p.id} withdrawn`);
-    setReason(""); setNotes("");
+    try {
+      await api.updateParticipant(p.id, {
+        status: "Withdrawn",
+        withdrawn: { date, reason, retainData: retain, authorizedBy: user.id, notes },
+      }, { userId: user.id, role: user.role, reason: "Withdrawal" });
+      toast.success(`${p.id} withdrawn`);
+      setReason(""); setNotes("");
+    } catch (err: any) { toast.error(err.message); }
   }
 
   const withdrawn = rows.filter(r => r.status === "Withdrawn");

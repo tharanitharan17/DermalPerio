@@ -3,6 +3,7 @@ import { useMemo, useState, useSyncExternalStore } from "react";
 import { api } from "@/lib/api";
 import { subscribe } from "@/lib/store";
 import { PageHeader } from "@/components/ui-primitives";
+import { getStudyGroupLabel, PROTOCOL } from "@/lib/protocol";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -26,7 +27,10 @@ function List() {
   const [status, setStatus] = useState<string>("all");
 
   const filtered = useMemo(() => rows.filter((r) => {
-    if (q && !r.id.toLowerCase().includes(q.toLowerCase())) return false;
+    if (q) {
+      const needle = q.toLowerCase();
+      if (!r.id.toLowerCase().includes(needle)) return false;
+    }
     if (group !== "all" && r.group !== group) return false;
     if (status !== "all" && r.status !== status) return false;
     return true;
@@ -37,22 +41,28 @@ function List() {
       <PageHeader title="Participants" description="Anonymized identifiers only. No personal names are stored in the research dataset."
         actions={<>
           <Button variant="outline" onClick={() => downloadCsv("participants.csv", filtered.map((r) => ({
-            participant_id: r.id, study_group: r.group, age: r.age, gender: r.gender,
-            fingerprint_pattern: r.fingerprint.pattern ?? "", periodontal_status: r.periodontal.status ?? "",
-            susceptibility: r.susceptibility ?? "", status: r.status,
+            participant_id: r.id,
+            study_group: getStudyGroupLabel(r.group),
+            age: r.age,
+            gender: r.gender,
+            institution: r.institution,
+            fingerprint_pattern: r.fingerprint.pattern ?? "",
+            periodontal_status: r.periodontal.status ?? "",
+            susceptibility: r.susceptibility ?? "",
+            status: r.status,
           })))}>Export CSV</Button>
           <Button asChild><Link to="/participants/new">Register</Link></Button>
         </>}
       />
       <div className="mb-4 flex flex-wrap gap-2">
-        <Input placeholder="Search ID..." value={q} onChange={(e) => setQ(e.target.value)} className="max-w-xs" />
+        <Input placeholder="Search Participant ID..." value={q} onChange={(e) => setQ(e.target.value)} className="max-w-xs" />
         <Select value={group} onValueChange={setGroup}>
-          <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+          <SelectTrigger className="w-56"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All groups</SelectItem>
-            <SelectItem value="I">Group I</SelectItem>
-            <SelectItem value="II">Group II</SelectItem>
-            <SelectItem value="III">Group III</SelectItem>
+            {PROTOCOL.groups.map((g) => (
+              <SelectItem key={g.id} value={g.id}>{g.name}</SelectItem>
+            ))}
           </SelectContent>
         </Select>
         <Select value={status} onValueChange={setStatus}>
@@ -76,7 +86,7 @@ function List() {
             {filtered.map((r) => (
               <TableRow key={r.id}>
                 <TableCell className="font-mono">{r.id}</TableCell>
-                <TableCell>{r.group}</TableCell>
+                <TableCell className="text-xs">{getStudyGroupLabel(r.group)}</TableCell>
                 <TableCell>{r.age}</TableCell>
                 <TableCell>{r.category ?? "—"}</TableCell>
                 <TableCell>{r.periodontal.status ?? "—"}</TableCell>

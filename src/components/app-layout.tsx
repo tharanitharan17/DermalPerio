@@ -3,19 +3,23 @@ import { useEffect } from "react";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { AppSidebar } from "./app-sidebar";
 import { useAuth } from "@/lib/auth";
+import { getRoleDisplayName } from "@/lib/types";
 import { ShieldAlert, Wifi, WifiOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 
 export function AppLayout() {
-  const { user } = useAuth();
+  const { user, loading } = useAuth();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   useEffect(() => {
-    if (!user) navigate({ to: "/login", search: { redirect: pathname } as any });
-  }, [user, navigate, pathname]);
+    if (!loading && !user) {
+      const nextSearch = pathname && pathname !== "/login" && pathname !== "/" ? { redirect: pathname } : {};
+      navigate({ to: "/login", search: nextSearch as any });
+    }
+  }, [user, loading, navigate, pathname]);
 
-  if (!user) return null;
+  if (loading || !user) return null;
 
   const crumbs = pathname.split("/").filter(Boolean);
 
@@ -39,19 +43,19 @@ export function AppLayout() {
                 <WifiOff className="h-3 w-3" /> Local-only
               </Badge>
               <Badge variant="outline" className="gap-1 text-xs">
-                <Wifi className="h-3 w-3" /> 127.0.0.1
+                <Wifi className="h-3 w-3" /> localhost
               </Badge>
               <span className="hidden text-xs text-muted-foreground md:inline">
-                {user.fullName} · {user.role}
+                {user.fullName} · {getRoleDisplayName(user.role)}
               </span>
             </div>
           </header>
-          <div className="no-print border-b bg-warning/15 px-4 py-2 text-xs text-warning-foreground">
+          <div className="no-print border-b bg-info/10 px-4 py-2 text-xs text-foreground">
             <div className="mx-auto flex max-w-7xl items-center gap-2">
               <ShieldAlert className="h-4 w-4" />
               <span>
-                <strong>Demo data layer.</strong> Replace <code>src/lib/api.ts</code> with calls to the local Python backend
-                (FastAPI/Flask) documented in <code>/docs/BACKEND_API.md</code>. Original fingerprint images are never stored.
+                <strong>Local SQLite backend active (localhost:8000).</strong> Authenticated sessions, server-side RBAC, and strict
+                fingerprint non-retention enforced. Original fingerprint images are never stored.
               </span>
             </div>
           </div>

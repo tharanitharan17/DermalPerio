@@ -1,72 +1,116 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { store } from "./store";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { api } from "./api";
+import { apiFetch, markSessionActive, onSessionExpired, setCsrfToken } from "./session";
 import type { Role, User } from "./types";
 
-const KEY = "dd-perio.session.v1";
-const IDLE_MS = 15 * 60 * 1000;
-
-interface Session { user: User; loginAt: string; }
 interface Ctx {
   user: User | null;
-  login: (username: string, _password: string) => Promise<User>;
-  loginAs: (role: Role) => User; // demo helper
-  logout: () => void;
+  loading: boolean;
+  sessionExpired: boolean;
+  clearSessionExpired: () => void;
+  login: (username: string, password: string, totpCode?: string) => Promise<User>;
+  logout: () => Promise<void>;
+  refreshSession: () => Promise<User | null>;
   hasRole: (...roles: Role[]) => boolean;
 }
+
 const AuthCtx = createContext<Ctx | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  async function refreshSession(): Promise<User | null> {
+    try {
+      const res = await apiFetch("/api/auth/me", { method: "GET" }, 5000);
+      if (!res.ok) {
+        setUser(null);
+        setCsrfToken("");
+        markSessionActive(false);
+        return null;
+      }
+      const data = (await res.json()) as { user: User; csrfToken: string };
+      setUser(data.user);
+      setCsrfToken(data.csrfToken || "");
+      markSessionActive(true);
+      setSessionExpired(false);
+      await api.hydrate(data.user.role);
+      return data.user;
+    } catch {
+      setUser(null);
+      setCsrfToken("");
+      markSessionActive(false);
+      api.clear();
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }
 
   useEffect(() => {
-    try {
-      const raw = typeof window !== "undefined" ? sessionStorage.getItem(KEY) : null;
-      if (raw) { const s: Session = JSON.parse(raw); setUser(s.user); }
-    } catch { /* ignore */ }
+    void refreshSession();
+    return onSessionExpired(() => {
+      setUser(null);
+      setSessionExpired(true);
+      api.clear();
+    });
   }, []);
 
-  useEffect(() => {
-    if (!user) return;
-    const reset = () => {
-      if (idleTimer.current) clearTimeout(idleTimer.current);
-      idleTimer.current = setTimeout(() => logout(), IDLE_MS);
-    };
-    const events = ["mousemove", "keydown", "click", "scroll"];
-    events.forEach((e) => window.addEventListener(e, reset, { passive: true }));
-    reset();
-    return () => { events.forEach((e) => window.removeEventListener(e, reset)); if (idleTimer.current) clearTimeout(idleTimer.current); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user]);
+  async function login(username: string, password: string, totpCode?: string): Promise<User> {
+    setSessionExpired(false);
+    const res = await apiFetch("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password, totpCode: totpCode || undefined }),
+    });
+    if (!res.ok) {
+      let msg = "Invalid credentials.";
+      try {
+        const body = (await res.json()) as { detail?: string };
+        if (body.detail) msg = body.detail;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(msg);
+    }
+    const data = (await res.json()) as { user: User; csrfToken: string };
+    setCsrfToken(data.csrfToken || "");
 
-  function persist(u: User | null) {
-    if (typeof window === "undefined") return;
-    if (u) sessionStorage.setItem(KEY, JSON.stringify({ user: u, loginAt: new Date().toISOString() }));
-    else sessionStorage.removeItem(KEY);
-  }
-
-  async function login(username: string) {
-    const u = store.users().find((x) => x.username === username);
-    if (!u) throw new Error("Invalid credentials");
-    setUser(u); persist(u);
-    store.log({ userId: u.id, role: u.role, action: "auth.login", status: "success" });
-    return u;
-  }
-  function loginAs(role: Role) {
-    const u = store.users().find((x) => x.role === role)!;
-    setUser(u); persist(u);
-    store.log({ userId: u.id, role: u.role, action: "auth.login", status: "success", reason: "demo role select" });
-    return u;
-  }
-  function logout() {
-    if (user) store.log({ userId: user.id, role: user.role, action: "auth.logout", status: "success" });
-    setUser(null); persist(null);
+    // Verify cookie & session roundtrip via GET /api/auth/me before confirming login
+    const verified = await refreshSession();
+    if (!verified) {
+      throw new Error("Session cookie verification failed (/api/auth/me returned unauthorized).");
+    }
+    return verified;
   }
 
-  const value = useMemo<Ctx>(() => ({
-    user, login, loginAs, logout,
-    hasRole: (...roles) => !!user && roles.includes(user.role),
-  }), [user]);
+  async function logout() {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      /* ignore network errors on logout */
+    } finally {
+      markSessionActive(false);
+      setUser(null);
+      setCsrfToken("");
+      setSessionExpired(false);
+      api.clear();
+    }
+  }
+
+  const value = useMemo<Ctx>(
+    () => ({
+      user,
+      loading,
+      sessionExpired,
+      clearSessionExpired: () => setSessionExpired(false),
+      login,
+      logout,
+      refreshSession,
+      hasRole: (...roles) => !!user && roles.includes(user.role),
+    }),
+    [user, loading, sessionExpired],
+  );
 
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>;
 }

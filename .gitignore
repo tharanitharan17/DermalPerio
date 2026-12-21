@@ -1,3 +1,8 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
 # Logs
 logs
 *.log
@@ -7,6 +12,7 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Node / Frontend build
 node_modules
 dist
 dist-ssr
@@ -19,6 +25,25 @@ dist-ssr
 # Wrangler / Cloudflare
 .wrangler/
 .dev.vars
+
+# Python / Backend runtime & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local databases, backups, consent documents & biometric/participant data
+*.db
+*.sqlite
+*.sqlite3
+*.db.bak*
+backend/data/
+data/
+backups/
+consent_documents/
 
 # Editor directories and files
 .vscode/*

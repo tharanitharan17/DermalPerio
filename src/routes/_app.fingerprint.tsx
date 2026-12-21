@@ -1,19 +1,17 @@
 /**
- * Fingerprint Capture — 10-finger workflow.
+ * 10-Finger Participant Collection & Automatic Analysis Workflow.
  *
  * NO-PERSISTENCE DESIGN:
- * This screen never handles a fingerprint image. It asks the local Python
- * backend to drive the scanner; the backend keeps the raw scan in memory only
- * for quality assessment + pattern classification and returns non-image
- * research fields. After the researcher confirms a classification the frontend
- * calls the release endpoint and only then shows the discard confirmation.
- * Nothing here touches localStorage, IndexedDB, cookies, analytics or logs.
+ * This screen never receives, holds, or stores a raw fingerprint image, ISO
+ * record, WSQ payload, or biometric template. All capture and ISO/WSQ decoding
+ * run locally in RAM on the Python backend; only derived research metrics and
+ * status metadata persist in local SQLite.
  */
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { api } from "@/lib/api";
 import { subscribe } from "@/lib/store";
-import { PageHeader, ResearchDisclaimer } from "@/components/ui-primitives";
+import { PageHeader, ResearchDisclaimer, StatCard } from "@/components/ui-primitives";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -23,29 +21,106 @@ import { Badge } from "@/components/ui/badge";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import {
-  CAPTURE_ORDER, ERROR_TEXT, HANDS, FINGERS, ScanFailure, captureFinger, getScannerStatus,
-  releaseCaptureBuffer, slotKey,
-  type CaptureError, type CaptureResult, type FingerSlot, type ScannerStatus,
+  CAPTURE_ORDER, ERROR_TEXT, FINGERS, HANDS, ScanFailure, captureFinger,
+  getParticipantFingerSession, getScannerStatus, slotKey, slotLabel,
+  type CaptureError, type CaptureResult, type FingerSessionRecord, type FingerSlot,
+  type ParticipantFingerSession, type ScannerStatus,
 } from "@/lib/scanner";
-import { CheckCircle2, Loader2, ShieldCheck, Fingerprint as FingerprintIcon, AlertTriangle } from "lucide-react";
+import {
+  AlertTriangle, CheckCircle2, Fingerprint as FingerprintIcon, Loader2, Pause, Play, RotateCcw, ShieldCheck,
+} from "lucide-react";
 
 export const Route = createFileRoute("/_app/fingerprint")({
   component: Fingerprint,
   validateSearch: (s: Record<string, unknown>) => ({ id: (s.id as string) || "" }),
   head: () => ({ meta: [
-    { title: "Fingerprint capture — DermalPerio" },
-    { name: "description", content: "Ephemeral 10-finger dermatoglyphic capture; raw images are never stored." },
-    { property: "og:title", content: "Fingerprint capture — DermalPerio" },
-    { property: "og:description", content: "Ephemeral 10-finger dermatoglyphic capture; raw images are never stored." },
+    { title: "10-Finger collection — DermalPerio" },
+    { name: "description", content: "Guided 10-finger dermatoglyphic capture and automatic ISO/WSQ analysis; raw images are never stored." },
+    { property: "og:title", content: "10-Finger collection — DermalPerio" },
+    { property: "og:description", content: "Guided 10-finger dermatoglyphic capture and automatic ISO/WSQ analysis; raw images are never stored." },
     { property: "og:type", content: "website" },
     { name: "twitter:card", content: "summary" },
   ] }),
 });
 
+function buildEmptySession(participantId: string): ParticipantFingerSession {
+  return {
+    participantId,
+    totalRequired: 10,
+    completedCount: 0,
+    pendingCount: 10,
+    failedCount: 0,
+    progressPercent: 0,
+    collectionCompleted: false,
+    fingers: CAPTURE_ORDER.map((s) => ({
+      participantId,
+      fingerKey: slotKey(s),
+      hand: s.hand,
+      finger: s.finger,
+      status: "Pending",
+      captureTimestamp: null,
+      scannerStatus: null,
+      imageWidth: null,
+      imageHeight: null,
+      imageDpi: null,
+      compressionFormat: null,
+      qualityScore: null,
+      quality: null,
+      qualitySource: null,
+      pattern: null,
+      patternSubtype: null,
+      patternExperimental: true,
+      confidence: null,
+      ridgeDensity: null,
+      minutiaeCount: null,
+      ridgeFlow: null,
+      ridgeFrequency: null,
+      featureExtractionStatus: "Pending",
+      analysisStatus: "Pending",
+      errorMessage: null,
+      algorithmVersion: null,
+      imageDiscarded: true,
+    })),
+  };
+}
+
+function toCaptureResult(r: FingerSessionRecord): CaptureResult | null {
+  if (r.status !== "Analyzed" || !r.pattern || r.qualityScore == null || !r.quality) return null;
+  return {
+    hand: r.hand,
+    finger: r.finger,
+    imageWidth: r.imageWidth ?? undefined,
+    imageHeight: r.imageHeight ?? undefined,
+    imageDpi: r.imageDpi ?? undefined,
+    compressionFormat: r.compressionFormat ?? undefined,
+    qualityScore: r.qualityScore,
+    quality: r.quality,
+    qualitySource: r.qualitySource ?? undefined,
+    pattern: r.pattern,
+    patternSubtype: r.patternSubtype ?? null,
+    patternExperimental: r.patternExperimental,
+    confidence: r.confidence,
+    ridgeDensity: r.ridgeDensity ?? 0,
+    minutiaeCount: r.minutiaeCount ?? 0,
+    ridgeFlow: r.ridgeFlow ?? 0,
+    ridgeFrequency: r.ridgeFrequency ?? 0,
+    featureExtractionStatus: r.featureExtractionStatus ?? undefined,
+    analysisStatus: r.analysisStatus ?? undefined,
+    processingDate: r.captureTimestamp ?? new Date().toISOString(),
+    algorithmVersion: r.algorithmVersion ?? "fm220-iso-1.2.0",
+    imageDiscarded: r.imageDiscarded,
+  };
+}
+
+function firstIncompleteKey(session: ParticipantFingerSession): string {
+  const next = session.fingers.find((f) => f.status !== "Analyzed");
+  return next ? next.fingerKey : session.fingers[0].fingerKey;
+}
+
 function Fingerprint() {
   const { id: initial } = Route.useSearch();
   const nav = useNavigate();
-  const { user } = useAuth();
+  const { user, hasRole } = useAuth();
   const rows = useSyncExternalStore(
     (cb) => { const u = subscribe(cb); return () => { u(); }; },
     () => api.participants(),
@@ -54,67 +129,122 @@ function Fingerprint() {
   const [id, setId] = useState(initial);
   const p = useMemo(() => rows.find((r) => r.id === id) ?? null, [rows, id]);
 
+  const authorized = hasRole("Researcher", "PrincipalInvestigator");
+  const consentOk = !!p && p.consent.obtained && p.status !== "Ineligible" && p.status !== "Withdrawn";
+
   const [scanner, setScanner] = useState<ScannerStatus>({ state: "backend-unavailable" });
-  const [slotIndex, setSlotIndex] = useState(0);
-  // Ephemeral, in-memory only for the duration of this screen.
-  const [results, setResults] = useState<Record<string, CaptureResult>>({});
-  const [pending, setPending] = useState<CaptureResult | null>(null);
-  const [scanning, setScanning] = useState(false);
+  const [session, setSession] = useState<ParticipantFingerSession | null>(null);
+  const [activeKey, setActiveKey] = useState<string>(slotKey(CAPTURE_ORDER[0]));
+  const [scanningKey, setScanningKey] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<CaptureError["code"] | null>(null);
-  const [discarded, setDiscarded] = useState(false);
-  const [finished, setFinished] = useState(false);
-
-  const slot: FingerSlot = CAPTURE_ORDER[Math.min(slotIndex, CAPTURE_ORDER.length - 1)];
-  const doneCount = Object.keys(results).length;
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
 
   const refreshScanner = useCallback(async () => {
     setScanner(await getScannerStatus());
   }, []);
 
+  const loadSession = useCallback(async (participantId: string, jumpToIncomplete = true) => {
+    const remote = await getParticipantFingerSession(participantId);
+    const nextSession = remote ?? buildEmptySession(participantId);
+    setSession(nextSession);
+    if (jumpToIncomplete) {
+      setActiveKey(firstIncompleteKey(nextSession));
+    }
+    return nextSession;
+  }, []);
+
   useEffect(() => { void refreshScanner(); }, [refreshScanner]);
 
-  // Changing participant resets the ephemeral session state.
   useEffect(() => {
-    setResults({}); setPending(null); setSlotIndex(0);
-    setAttempt(0); setError(null); setDiscarded(false); setFinished(false);
-  }, [id]);
+    setError(null);
+    setErrorDetail(null);
+    setPaused(false);
+    setAttempt(0);
+    if (!p) {
+      setSession(null);
+      setActiveKey(slotKey(CAPTURE_ORDER[0]));
+      return;
+    }
+    void loadSession(p.id, true);
+  }, [p, loadSession]);
 
-  async function startScan(rescan = false) {
-    if (!p) { toast.error("Select a participant first."); return; }
-    if (scanner.state !== "connected") { setError(scanner.state === "disconnected" ? "scanner-disconnected" : "backend-unavailable"); return; }
-    setError(null); setPending(null); setDiscarded(false); setScanning(true);
-    const n = rescan ? attempt + 1 : attempt;
+  const activeRecord: FingerSessionRecord | null = useMemo(() => {
+    if (!session) return null;
+    return session.fingers.find((f) => f.fingerKey === activeKey) ?? session.fingers[0] ?? null;
+  }, [session, activeKey]);
+
+  const activeSlot: FingerSlot = useMemo(() => {
+    if (activeRecord) return { hand: activeRecord.hand, finger: activeRecord.finger };
+    return CAPTURE_ORDER[0];
+  }, [activeRecord]);
+
+  async function startScan(isRetry = false) {
+    if (!p || !user) { toast.error("Select a participant first."); return; }
+    if (!authorized) { toast.error("Only Researcher or Principal Investigator may capture fingerprints."); return; }
+    if (!consentOk) { toast.error("Please complete the consent process before proceeding."); return; }
+    if (scanner.state !== "connected") {
+      setError(scanner.state === "disconnected" ? "scanner-disconnected" : "backend-unavailable");
+      setErrorDetail(null);
+      return;
+    }
+    setPaused(false);
+    setError(null);
+    setErrorDetail(null);
+    setScanningKey(activeKey);
+    const n = isRetry ? attempt + 1 : attempt;
     setAttempt(n);
+
     try {
-      const res = await captureFinger(p.id, slot, n);
-      setPending(res);
+      await captureFinger(p.id, activeSlot, n);
+      const updated = await loadSession(p.id, false);
+      toast.success(`${slotLabel(activeSlot)} captured & analyzed.`);
+
+      if (updated.collectionCompleted) {
+        const captures = updated.fingers
+          .map(toCaptureResult)
+          .filter((x): x is CaptureResult => x !== null);
+        if (captures.length === 10) {
+          await api.saveFingerprintSession(p.id, captures, { userId: user.id, role: user.role });
+          await api.updateParticipant(p.id, { status: "ReadyForReview" }, {
+            userId: user.id, role: user.role, reason: "10-finger collection completed",
+          });
+        }
+        toast.success(`All 10 fingers completed for ${p.id}.`);
+      } else {
+        // Advance automatically to the next incomplete finger after successful analysis
+        const afterIdx = updated.fingers.findIndex((f) => f.fingerKey === activeKey);
+        const nextAfter = updated.fingers.slice(afterIdx + 1).find((f) => f.status !== "Analyzed");
+        const nextAny = updated.fingers.find((f) => f.status !== "Analyzed");
+        const target = nextAfter ?? nextAny;
+        if (target) setActiveKey(target.fingerKey);
+      }
+      setAttempt(0);
     } catch (e) {
-      setError(e instanceof ScanFailure ? e.code : "processing-failed");
+      const code = e instanceof ScanFailure ? e.code : "processing-failed";
+      const detail = e instanceof ScanFailure ? (e.detail ?? null) : null;
+      setError(code);
+      setErrorDetail(detail);
+      // Refresh persisted failure status, but do NOT auto-advance on failure
+      await loadSession(p.id, false);
     } finally {
-      setScanning(false);
+      setScanningKey(null);
     }
   }
 
-  async function confirmAndContinue() {
-    if (!p || !pending) return;
-    // Only after the backend confirms the buffer release do we claim discard.
-    const released = await releaseCaptureBuffer(p.id, slot);
-    if (!released) { setError("processing-failed"); return; }
-    setResults((r) => ({ ...r, [slotKey(slot)]: pending }));
-    setDiscarded(true);
-    setPending(null);
-    setAttempt(0);
-    setSlotIndex((i) => Math.min(i + 1, CAPTURE_ORDER.length - 1));
+  function pauseCollection() {
+    setPaused(true);
+    toast.info("Collection paused. Previously analyzed fingers are preserved.");
   }
 
-  function finish() {
-    if (!p || !user) return;
-    const captures = Object.values(results);
-    if (!captures.length) { toast.error("Capture at least one finger before finishing."); return; }
-    api.saveFingerprintSession(p.id, captures, { userId: user.id, role: user.role });
-    setFinished(true);
-    toast.success("Capture session saved. Only derived features were retained.");
+  function resumeCollection() {
+    setPaused(false);
+    setError(null);
+    setErrorDetail(null);
+    if (session) {
+      setActiveKey(firstIncompleteKey(session));
+    }
   }
 
   const statusBadge =
@@ -125,25 +255,35 @@ function Fingerprint() {
         : <Badge variant="destructive">Local service unavailable</Badge>;
 
   return (
-    <div className="max-w-5xl">
-      <PageHeader title="Fingerprint capture" description="Ephemeral, local-only scanning. Raw fingerprint images are never stored, uploaded, or cached." />
+    <div className="max-w-6xl space-y-4">
+      <PageHeader
+        title="10-Finger fingerprint capture & analysis"
+        description="Guided 10-finger collection using local FM220U L1 capture and automatic ISO/WSQ analysis. Raw images are never stored."
+      />
       <ResearchDisclaimer />
 
-      <Alert className="mt-4 border-info/40 bg-info/10">
+      {!authorized && (
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Restricted</AlertTitle>
+          <AlertDescription>Only Researcher or Principal Investigator may collect or view participant fingerprints.</AlertDescription>
+        </Alert>
+      )}
+
+      <Alert className="border-info/40 bg-info/10">
         <ShieldCheck className="h-4 w-4" />
-        <AlertTitle>Privacy guarantee</AlertTitle>
+        <AlertTitle>Biometric privacy guarantee</AlertTitle>
         <AlertDescription>
-          The scan is handled entirely by the local processing service. The browser never receives the raw image. After each
-          confirmation the backend releases the memory buffer — no disk file, database row, template, localStorage entry, log
-          line, or external transmission is ever created.
+          Fingerprints are processed locally in RAM. Raw ISO/WSQ payloads and templates are never stored in browser storage,
+          logs, or the database — only derived non-invertible research metrics persist per finger.
         </AlertDescription>
       </Alert>
 
-      <Card className="mt-4">
+      <Card>
         <CardHeader><CardTitle className="text-base">Participant &amp; scanner</CardTitle></CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-2">
+        <CardContent className="grid gap-4 md:grid-cols-2">
           <div className="space-y-1">
-            <p className="text-xs text-muted-foreground">Participant ID (read-only anonymous ID)</p>
+            <p className="text-xs text-muted-foreground">Participant ID (anonymous)</p>
             <Select value={id} onValueChange={setId}>
               <SelectTrigger><SelectValue placeholder="Choose PD-###" /></SelectTrigger>
               <SelectContent>{rows.map((r) => <SelectItem key={r.id} value={r.id}>{r.id} — {r.status}</SelectItem>)}</SelectContent>
@@ -151,111 +291,206 @@ function Fingerprint() {
           </div>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">Scanner connection status</p>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 pt-1">
               {statusBadge}
               <Button size="sm" variant="ghost" onClick={() => void refreshScanner()}>Re-check</Button>
             </div>
-            {scanner.simulated && <p className="text-xs text-muted-foreground">Simulated adapter — hardware SDK integration pending.</p>}
           </div>
         </CardContent>
       </Card>
 
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
-        <Card>
-          <CardHeader><CardTitle className="text-base">Capture progress</CardTitle></CardHeader>
-          <CardContent className="space-y-4">
-            <Progress value={Math.round((doneCount / CAPTURE_ORDER.length) * 100)} />
-            <p className="text-xs text-muted-foreground">{doneCount} of {CAPTURE_ORDER.length} fingers captured</p>
-            {HANDS.map((hand) => (
-              <div key={hand}>
-                <p className="text-sm font-medium">{hand} hand</p>
-                <ul className="mt-1 space-y-1 text-sm">
-                  {FINGERS.map((finger) => {
-                    const key = slotKey({ hand, finger });
-                    const captured = !!results[key];
-                    const current = slot.hand === hand && slot.finger === finger;
-                    return (
-                      <li key={key} className={`flex items-center gap-2 ${captured ? "text-success" : current ? "text-foreground" : "text-muted-foreground"}`}>
-                        <span className="w-4">{captured ? "✓" : current ? "→" : "○"}</span>
-                        <span>{finger}</span>
-                        {captured && <span className="text-xs text-muted-foreground">{results[key].pattern} · Q {results[key].qualityScore}</span>}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
+      {p && !consentOk && (
+        <Alert>
+          <AlertTitle>Consent verification</AlertTitle>
+          <AlertDescription>
+            Please complete the consent process before proceeding with fingerprint collection for {p.id}.
+          </AlertDescription>
+        </Alert>
+      )}
 
-        <Card>
-          <CardHeader><CardTitle className="text-base">Current capture</CardTitle></CardHeader>
-          <CardContent className="space-y-3">
-            <div className="rounded-md border bg-muted/40 p-4">
-              <div className="flex items-center gap-2 text-sm">
-                <FingerprintIcon className="h-4 w-4 text-primary" />
-                <span className="font-medium">{slot.hand} hand — {slot.finger}</span>
-              </div>
-              <dl className="mt-3 grid grid-cols-2 gap-y-2 text-sm">
-                <dt className="text-muted-foreground">Scan quality</dt>
-                <dd>{pending ? `${pending.quality} (${pending.qualityScore}/100)` : "—"}</dd>
-                <dt className="text-muted-foreground">Pattern classification</dt>
-                <dd>{pending?.pattern ?? "—"}</dd>
-                <dt className="text-muted-foreground">Confidence</dt>
-                <dd>{pending?.confidence != null ? `${Math.round(pending.confidence * 100)}%` : "Not provided"}</dd>
-                <dt className="text-muted-foreground">Ridge density</dt>
-                <dd>{pending?.ridgeDensity ?? "—"}</dd>
-                <dt className="text-muted-foreground">Minutiae</dt>
-                <dd>{pending?.minutiaeCount ?? "—"}</dd>
-              </dl>
-            </div>
+      {p && session && (
+        <>
+          <div className="grid gap-3 md:grid-cols-4">
+            <StatCard label="Fingers completed" value={`${session.completedCount} / 10`} tone={session.collectionCompleted ? "success" : "default"} />
+            <StatCard label="Pending fingers" value={session.pendingCount} tone={session.pendingCount > 0 ? "warning" : "default"} />
+            <StatCard label="Failed fingers" value={session.failedCount} tone={session.failedCount > 0 ? "danger" : "default"} />
+            <StatCard label="Collection status" value={session.collectionCompleted ? "Completed" : paused ? "Paused" : "In Progress"} tone={session.collectionCompleted ? "success" : "info"} />
+          </div>
 
-            {scanning && (
-              <p className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" /> Scanning and processing locally…
-              </p>
-            )}
+          <div className="grid gap-4 md:grid-cols-2">
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0">
+                <CardTitle className="text-base">10-Finger collection checklist</CardTitle>
+                <span className="text-xs text-muted-foreground">{session.progressPercent}%</span>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <Progress value={session.progressPercent} />
+                {HANDS.map((hand) => (
+                  <div key={hand}>
+                    <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{hand} hand</p>
+                    <ul className="space-y-1">
+                      {FINGERS.map((finger) => {
+                        const key = `${hand}-${finger}`;
+                        const rec = session.fingers.find((f) => f.fingerKey === key);
+                        const isScanning = scanningKey === key;
+                        const status = isScanning ? "Scanning" : (rec?.status ?? "Pending");
+                        const isCurrent = activeKey === key;
+                        return (
+                          <li key={key}>
+                            <button
+                              type="button"
+                              onClick={() => { setActiveKey(key); setError(null); setErrorDetail(null); }}
+                              className={`flex w-full items-center justify-between rounded-md border px-3 py-2 text-left text-sm transition ${
+                                isCurrent ? "border-primary bg-primary/5" : "border-transparent hover:bg-muted/60"
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 font-medium">
+                                <span className="w-4 text-center text-xs">{isCurrent ? "→" : "•"}</span>
+                                {hand} {finger}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {rec?.status === "Analyzed" && rec.pattern && (
+                                  <span className="text-xs text-muted-foreground">
+                                    {rec.patternSubtype || rec.pattern} · Q {rec.qualityScore}
+                                  </span>
+                                )}
+                                <Badge
+                                  variant={status === "Failed" ? "destructive" : status === "Analyzed" ? "default" : "secondary"}
+                                  className={status === "Analyzed" ? "bg-success/15 text-success hover:bg-success/15" : ""}
+                                >
+                                  {status}
+                                </Badge>
+                              </div>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
 
-            {error && (
-              <Alert variant="destructive">
-                <AlertTriangle className="h-4 w-4" />
-                <AlertTitle>Scan failed</AlertTitle>
-                <AlertDescription>{ERROR_TEXT[error]}</AlertDescription>
-              </Alert>
-            )}
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <FingerprintIcon className="h-4 w-4 text-primary" />
+                  <span>{slotLabel(activeSlot)} — {scanningKey === activeKey ? "Scanning" : activeRecord?.status ?? "Pending"}</span>
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <Alert>
+                  <AlertTitle>Researcher guidance</AlertTitle>
+                  <AlertDescription>
+                    {paused
+                      ? "Collection is paused. Click Resume Collection to continue from the first incomplete finger."
+                      : `Place ${slotLabel(activeSlot)} on the FM220U L1 scanner and click Start Scan. Anatomical position is researcher-selected metadata.`}
+                  </AlertDescription>
+                </Alert>
 
-            {discarded && !pending && (
-              <Alert className="border-success/40 bg-success/10">
-                <CheckCircle2 className="h-4 w-4 text-success" />
-                <AlertTitle>✓ Scan processed</AlertTitle>
-                <AlertDescription>Original fingerprint image discarded.</AlertDescription>
-              </Alert>
-            )}
+                <div className="rounded-md border bg-muted/40 p-4">
+                  <dl className="grid grid-cols-2 gap-y-2 text-sm">
+                    <dt className="text-muted-foreground">Participant ID</dt>
+                    <dd className="text-right font-medium">{p.id}</dd>
+                    <dt className="text-muted-foreground">Anatomical finger</dt>
+                    <dd className="text-right font-medium">{slotLabel(activeSlot)}</dd>
+                    <dt className="text-muted-foreground">Capture timestamp</dt>
+                    <dd className="text-right font-medium text-xs">{activeRecord?.captureTimestamp ? new Date(activeRecord.captureTimestamp).toLocaleString() : "—"}</dd>
+                    <dt className="text-muted-foreground">Scanner capture status</dt>
+                    <dd className="text-right font-medium">{scanningKey === activeKey ? "Scanning…" : (activeRecord?.scannerStatus ?? "Pending")}</dd>
+                    <dt className="text-muted-foreground">Validated image quality</dt>
+                    <dd className="text-right font-medium">
+                      {activeRecord?.quality ? `${activeRecord.quality} (${activeRecord.qualityScore}/100)` : "—"}
+                      {activeRecord?.qualitySource && (
+                        <span className="block text-xs font-normal text-muted-foreground">{activeRecord.qualitySource}</span>
+                      )}
+                    </dd>
+                    <dt className="text-muted-foreground">Pattern classification</dt>
+                    <dd className="text-right font-medium">
+                      {activeRecord?.pattern ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{activeRecord.pattern}</span>
+                          {activeRecord.patternExperimental && (
+                            <Badge variant="outline" className="text-[10px] font-normal">Experimental</Badge>
+                          )}
+                        </span>
+                      ) : "—"}
+                    </dd>
+                    <dt className="text-muted-foreground">Pattern subtype</dt>
+                    <dd className="text-right font-medium">{activeRecord?.patternSubtype ?? "—"}</dd>
+                    <dt className="text-muted-foreground">Classification confidence</dt>
+                    <dd className="text-right font-medium">
+                      {activeRecord?.confidence != null ? `${Math.round(activeRecord.confidence * 100)}%` : "—"}
+                    </dd>
+                    <dt className="text-muted-foreground">Algorithm version</dt>
+                    <dd className="text-right font-medium">{activeRecord?.algorithmVersion ?? "—"}</dd>
+                    <dt className="text-muted-foreground">Analysis status</dt>
+                    <dd className="text-right font-medium">{activeRecord?.analysisStatus ?? "Pending"}</dd>
+                    <dt className="text-muted-foreground">Raw biometric buffer</dt>
+                    <dd className="text-right font-medium">{activeRecord?.status === "Analyzed" ? "Discarded (not retained)" : "—"}</dd>
+                  </dl>
+                </div>
 
-            <div className="flex flex-wrap gap-2 pt-1">
-              <Button onClick={() => void startScan(false)} disabled={scanning || !p || !!pending}>Start Scan</Button>
-              <Button variant="outline" onClick={() => void startScan(true)} disabled={scanning || !p}>Re-scan</Button>
-              <Button variant="secondary" onClick={() => void confirmAndContinue()} disabled={!pending || scanning}>Confirm &amp; Continue</Button>
-              <Button variant="outline" onClick={finish} disabled={!doneCount || finished}>Finish</Button>
-            </div>
+                {scanningKey && (
+                  <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" /> Capturing {slotLabel(activeSlot)} from FM220U L1 and decoding ISO/WSQ…
+                  </p>
+                )}
 
-            {finished && (
-              <Alert className="border-success/40 bg-success/10">
-                <CheckCircle2 className="h-4 w-4 text-success" />
-                <AlertTitle>Session complete</AlertTitle>
-                <AlertDescription>
-                  Derived dermatoglyphic features saved for {p?.id}. No fingerprint image was stored at any point.
-                  <div className="pt-2">
-                    <Button size="sm" variant="outline" onClick={() => p && nav({ to: "/features", search: { id: p.id } as any })}>
+                {(error || activeRecord?.status === "Failed") && (
+                  <Alert variant="destructive">
+                    <AlertTriangle className="h-4 w-4" />
+                    <AlertTitle>Capture or analysis failed for {slotLabel(activeSlot)}</AlertTitle>
+                    <AlertDescription>
+                      {errorDetail || activeRecord?.errorMessage || (error ? ERROR_TEXT[error] : "Capture failed.")}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                {session.collectionCompleted && (
+                  <Alert className="border-success/40 bg-success/10">
+                    <CheckCircle2 className="h-4 w-4 text-success" />
+                    <AlertTitle>10-Finger collection completed</AlertTitle>
+                    <AlertDescription>
+                      All 10 fingers for {p.id} are analyzed and persisted locally. Raw biometric data was discarded after each scan.
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button
+                    onClick={() => void startScan(activeRecord?.status === "Failed" || activeRecord?.status === "Analyzed")}
+                    disabled={!!scanningKey || !authorized || !consentOk || paused}
+                  >
+                    {activeRecord?.status === "Failed"
+                      ? "Retry Failed Finger"
+                      : activeRecord?.status === "Analyzed"
+                        ? "Re-scan Finger"
+                        : "Start Scan"}
+                  </Button>
+                  {!paused ? (
+                    <Button variant="outline" onClick={pauseCollection} disabled={!!scanningKey}>
+                      <Pause className="mr-1 h-4 w-4" /> Pause
+                    </Button>
+                  ) : (
+                    <Button variant="secondary" onClick={resumeCollection}>
+                      <Play className="mr-1 h-4 w-4" /> Resume
+                    </Button>
+                  )}
+                  <Button variant="ghost" onClick={() => setActiveKey(firstIncompleteKey(session))} disabled={!!scanningKey || session.collectionCompleted}>
+                    <RotateCcw className="mr-1 h-4 w-4" /> First Incomplete
+                  </Button>
+                  {session.collectionCompleted && (
+                    <Button variant="outline" onClick={() => nav({ to: "/features", search: { id: p.id } as any })}>
                       Proceed to feature extraction
                     </Button>
-                  </div>
-                </AlertDescription>
-              </Alert>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        </>
+      )}
     </div>
   );
 }

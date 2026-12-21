@@ -36,15 +36,19 @@ function Review() {
   ] as const : [];
   const ready = p && checklist.every(([, ok]) => ok);
 
-  function finalize() {
+  async function finalize() {
     if (!p || !user) return;
-    api.updateParticipant(p.id, { status: "Completed" }, { userId: user.id, role: user.role, reason: "Finalized after review" });
-    toast.success(`${p.id} marked completed`);
+    try {
+      await api.updateParticipant(p.id, { status: "Completed" }, { userId: user.id, role: user.role, reason: "Finalized after review" });
+      toast.success(`${p.id} marked completed`);
+    } catch (err: any) { toast.error(err.message); }
   }
-  function lock() {
+  async function lock() {
     if (!p || !user) return;
-    api.updateParticipant(p.id, { status: "Locked" }, { userId: user.id, role: user.role, reason: "Locked" });
-    toast.success(`${p.id} locked`);
+    try {
+      await api.updateParticipant(p.id, { status: "Locked" }, { userId: user.id, role: user.role, reason: "Locked" });
+      toast.success(`${p.id} locked`);
+    } catch (err: any) { toast.error(err.message); }
   }
 
   return (
